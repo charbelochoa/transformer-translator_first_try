@@ -64,17 +64,40 @@ def argumentos():
 
 
 def elegir_dispositivo(nombre):
-    if nombre == "tpu":
-        if not hasattr(torch, "tpu") or not torch.tpu.is_available():
-            raise RuntimeError("No se detectó una TPU. Verifica TorchTPU y el entorno v5e-1.")
-        if torch.tpu.device_count() != 1:
-            raise RuntimeError("Selecciona una TPU v5e-1 de un solo chip.")
+    if nombre != "tpu":
+        return torch.device(nombre)
+    dispositivo = torch.accelerator.current_accelerator(check_available=True)
+    if dispositivo is None or dispositivo.type != "tpu":
+        raise RuntimeError("No se detectó una TPU. Verifica TorchTPU y el entorno v5e-1.")
+    if torch.accelerator.device_count() != 1:
+        raise RuntimeError("Selecciona una TPU v5e-1 de un solo chip.")
+    try:
         propiedades = torch.tpu.get_device_properties(0)
         print(
             f"{propiedades.name} | HBM total: {propiedades.hbm_bytes_per_device / 2**30:.1f} GiB",
             flush=True,
         )
-    return torch.device(nombre)
+    except (AttributeError, RuntimeError) as error:
+        print(f"TPU detectada. Sin información de memoria: {error}", flush=True)
+    return dispositivo
+
+
+def obtener_azar_tpu():
+    try:
+        return torch.accelerator.random.get_rng_state()
+    except (AttributeError, RuntimeError) as error:
+        print(f"Se guardará el avance sin el estado aleatorio de la TPU: {error}", flush=True)
+        return None
+
+
+def restaurar_azar_tpu(azar):
+    try:
+        restaurar = getattr(torch.accelerator.random, "set_rng_state", None)
+        if restaurar is None:
+            restaurar = torch.tpu.set_rng_state
+        restaurar(azar)
+    except (AttributeError, RuntimeError) as error:
+        print(f"Se reanuda sin restaurar el estado aleatorio de la TPU: {error}", flush=True)
 
 
 def informar_memoria():
@@ -324,7 +347,7 @@ def entrenar(parametros):
         paso, epoca, desde, minimo = (estado[clave] for clave in ("paso", "epoca", "desde", "minimo"))
         torch.set_rng_state(estado["azar"])
         if tpu and estado["azar_tpu"] is not None:
-            torch.tpu.set_rng_state(estado["azar_tpu"])
+            restaurar_azar_tpu(estado["azar_tpu"])
         del estado
     perdida, actualizar = pasos_modelo(modelo, optimizador, mixto, tpu and not parametros.sin_compilar)
     limite = paso + parametros.pasos
@@ -401,7 +424,7 @@ def entrenar(parametros):
                         "desde": desde,
                         "minimo": minimo,
                         "azar": torch.get_rng_state(),
-                        "azar_tpu": torch.tpu.get_rng_state() if tpu else None,
+                        "azar_tpu": obtener_azar_tpu() if tpu else None,
                     },
                     respaldo,
                 )

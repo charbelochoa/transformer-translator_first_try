@@ -3,7 +3,8 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
@@ -24,7 +25,60 @@ from dataset import (
 )
 from inference import Sesion, cargar
 from model import Traductor
-from train import argumentos, calcular, entrenar, guardar, recuperar
+from train import (
+    argumentos,
+    calcular,
+    elegir_dispositivo,
+    entrenar,
+    guardar,
+    obtener_azar_tpu,
+    recuperar,
+    restaurar_azar_tpu,
+)
+
+
+class PruebasDispositivo(unittest.TestCase):
+    def test_detectar_tpu(self):
+        dispositivo = SimpleNamespace(type="tpu")
+        modulo = Mock(spec=["get_device_properties"])
+        modulo.get_device_properties.side_effect = RuntimeError("Sin datos de memoria")
+        with (
+            patch.object(torch, "tpu", modulo, create=True),
+            patch.object(torch.accelerator, "current_accelerator", return_value=dispositivo) as detectar,
+            patch.object(torch.accelerator, "device_count", return_value=1),
+        ):
+            self.assertIs(elegir_dispositivo("tpu"), dispositivo)
+            detectar.assert_called_once_with(check_available=True)
+
+    def test_evitar_otro_dispositivo(self):
+        for dispositivo in (None, torch.device("cuda"), torch.device("cpu")):
+            with (
+                patch.object(torch.accelerator, "current_accelerator", return_value=dispositivo),
+                self.assertRaisesRegex(RuntimeError, "No se detectó"),
+            ):
+                elegir_dispositivo("tpu")
+        with (
+            patch.object(
+                torch.accelerator, "current_accelerator", return_value=SimpleNamespace(type="tpu")
+            ),
+            patch.object(torch.accelerator, "device_count", return_value=4),
+            self.assertRaisesRegex(RuntimeError, "un solo chip"),
+        ):
+            elegir_dispositivo("tpu")
+
+    def test_azar_tpu(self):
+        azar = torch.get_rng_state()
+        aleatorio = Mock(spec=["get_rng_state"])
+        aleatorio.get_rng_state.return_value = azar
+        modulo = Mock(spec=["set_rng_state"])
+        with (
+            patch.object(torch.accelerator, "random", aleatorio, create=True),
+            patch.object(torch, "tpu", modulo, create=True),
+        ):
+            restaurar_azar_tpu(obtener_azar_tpu())
+            modulo.set_rng_state.assert_called_once_with(azar)
+            aleatorio.get_rng_state.side_effect = RuntimeError("Generador no disponible")
+            self.assertIsNone(obtener_azar_tpu())
 
 
 class Pruebas(unittest.TestCase):
