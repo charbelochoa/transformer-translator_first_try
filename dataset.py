@@ -13,6 +13,9 @@ URL = f"https://huggingface.co/datasets/Helsinki-NLP/opus_books/resolve/{REVISIO
 HUELLA = "dfc81385b54e4d1a2f10d32ee1f820f036e90ecf75a188c22e90bf8f08af7a11"
 ESPECIALES = ["[UNK]", "[PAD]", "[SOS]", "[EOS]"]
 DESCONOCIDO, RELLENO, INICIO, FIN = range(4)
+IDIOMAS = ["<2es>", "<2en>"]
+HACIA_ES, HACIA_EN = 4, 5
+DIRECCIONES = {"en-es": HACIA_ES, "es-en": HACIA_EN}
 
 
 def leer_pares(archivo=None):
@@ -32,11 +35,27 @@ def leer_pares(archivo=None):
 
 
 def separar(pares):
+    grupos = {}
+
+    def raiz(frase):
+        grupos.setdefault(frase, frase)
+        while grupos[frase] != frase:
+            grupos[frase] = grupos[grupos[frase]]
+            frase = grupos[frase]
+        return frase
+
+    claves = []
+    for par in pares:
+        ingles, espanol = (" ".join(texto.casefold().split()) for texto in par)
+        clave = "en:" + ingles
+        izquierda, derecha = raiz(clave), raiz("es:" + espanol)
+        grupos[max(izquierda, derecha)] = min(izquierda, derecha)
+        claves.append(clave)
     entrenamiento, validacion = [], []
-    for origen, destino in pares:
-        clave = " ".join(origen.casefold().split()).encode()
-        grupo = int.from_bytes(hashlib.sha256(clave).digest()[:4], "big") % 10
-        (validacion if grupo == 0 else entrenamiento).append((origen, destino))
+    for par, clave in zip(pares, claves):
+        texto = raiz(clave).removeprefix("en:").encode()
+        grupo = int.from_bytes(hashlib.sha256(texto).digest()[:4], "big") % 10
+        (validacion if grupo == 0 else entrenamiento).append(par)
     return entrenamiento, validacion
 
 
@@ -47,7 +66,7 @@ def crear_bpe(pares, ruta):
     entrenador = trainers.BpeTrainer(
         vocab_size=16384,
         min_frequency=2,
-        special_tokens=ESPECIALES,
+        special_tokens=ESPECIALES + IDIOMAS,
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
     )
     tokenizador.train_from_iterator(
@@ -64,8 +83,9 @@ def tokenizadores(tipo):
     resultado = []
     for archivo in archivos:
         tokenizador = Tokenizer.from_file(str(archivo))
-        if [tokenizador.token_to_id(texto) for texto in ESPECIALES] != list(range(4)):
-            raise ValueError(f"Identificadores especiales incompatibles en {archivo}")
+        especiales = ESPECIALES + IDIOMAS if tipo == "bpe" else ESPECIALES
+        if [tokenizador.token_to_id(texto) for texto in especiales] != list(range(len(especiales))):
+            raise ValueError(f"Actualiza {archivo.name} y los scripts juntos desde la rama TPU.")
         resultado.append(tokenizador)
     huella = hashlib.sha256(b"".join(ruta.read_bytes() for ruta in archivos)).hexdigest()
     return *resultado, huella
@@ -80,18 +100,36 @@ def codificar(pares, ingles, espanol):
             yield entrada.ids, salida.ids
 
 
-def preparar(pares, ingles, espanol, longitud):
-    filas = []
+def preparar(pares, ingles, espanol, longitud, bilingue=True):
+    bloques = []
     for origen, destino in codificar(pares, ingles, espanol):
-        if len(origen) + 2 <= longitud and len(destino) + 1 <= longitud:
-            filas.append(([INICIO, *origen, FIN], [INICIO, *destino], [*destino, FIN]))
-    if not filas:
+        if bilingue:
+            if max(len(origen), len(destino)) + 2 <= longitud:
+                bloques.append((origen, destino))
+        elif len(origen) + 2 <= longitud and len(destino) + 1 <= longitud:
+            bloques.append((origen, destino))
+    if not bloques:
         raise ValueError("No hay pares para esta longitud y partición.")
-    print(f"Pares conservados: {len(filas):,}/{len(pares):,}", flush=True)
-    datos = torch.full((len(filas), 3, longitud), RELLENO, dtype=torch.long)
-    for indice, fila in enumerate(filas):
-        for columna, valores in enumerate(fila):
-            datos[indice, columna, : len(valores)] = torch.tensor(valores)
+    cantidad = len(bloques)
+    print(f"Pares conservados: {cantidad:,}/{len(pares):,}", flush=True)
+    filas = cantidad * (2 if bilingue else 1)
+    datos = torch.full((filas, 3, longitud), RELLENO, dtype=torch.long)
+
+    def escribir(indice, marca, entrada, salida):
+        fila = datos[indice]
+        fila[0, 0] = marca
+        fila[0, 1 : 1 + entrada.numel()] = entrada
+        fila[0, 1 + entrada.numel()] = FIN
+        fila[1, 0] = INICIO
+        fila[1, 1 : 1 + salida.numel()] = salida
+        fila[2, : salida.numel()] = salida
+        fila[2, salida.numel()] = FIN
+
+    for indice, (origen, destino) in enumerate(bloques):
+        entrada, salida = torch.tensor(origen), torch.tensor(destino)
+        escribir(indice, HACIA_ES if bilingue else INICIO, entrada, salida)
+        if bilingue:
+            escribir(indice + cantidad, HACIA_EN, salida, entrada)
     return datos
 
 
@@ -100,8 +138,22 @@ def lotes(datos, tamano, semilla=None, desde=0):
         orden = torch.arange(len(datos))
     else:
         orden = torch.randperm(len(datos), generator=torch.Generator().manual_seed(semilla))
-    for inicio in range(desde * tamano, len(datos), tamano):
-        lote = datos.index_select(0, orden[inicio : inicio + tamano])
+    longitudes = None
+    if datos.size(2) == 128:
+        largas = (datos[:, :, 64:] != RELLENO).any(dim=(1, 2))
+        es_larga = largas[orden]
+        orden = torch.cat((orden[~es_larga], orden[es_larga]))
+        longitudes = largas
+    bloques = orden.split(tamano)
+    recorrido = range(len(bloques))
+    if semilla is not None and longitudes is not None:
+        generador = torch.Generator().manual_seed(semilla + 1)
+        recorrido = torch.randperm(len(bloques), generator=generador).tolist()
+    for indice in recorrido[desde:]:
+        indices = bloques[indice]
+        corto = longitudes is not None and not longitudes[indices].any()
+        ancho = 64 if corto else datos.size(2)
+        lote = datos[:, :, :ancho].index_select(0, indices)
         if len(lote) < tamano:
             extra = lote[:1].expand(tamano - len(lote), -1, -1).clone()
             extra[:, 2].fill_(RELLENO)
@@ -121,7 +173,8 @@ def medir(pares, tipo):
         )
     for longitud in (64, 128, 256):
         dentro = sum(
-            len(origen) + 2 <= longitud and len(destino) + 1 <= longitud for origen, destino in conteos
+            len(origen) + 2 <= longitud and len(destino) + (2 if tipo == "bpe" else 1) <= longitud
+            for origen, destino in conteos
         )
         print(f"{tipo} | longitud {longitud} | caben {dentro}/{len(pares)}")
 

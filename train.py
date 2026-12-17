@@ -1,7 +1,10 @@
 import argparse
 import hashlib
 import math
+import pickle
+import shutil
 import time
+import zipfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -18,13 +21,16 @@ def argumentos():
     opciones.add_argument("--dispositivo", choices=["tpu", "cpu"], default="tpu")
     opciones.add_argument("--perfil", choices=["moderno", "original", "prueba"], default="moderno")
     opciones.add_argument("--archivo", type=Path)
-    opciones.add_argument("--carpeta", type=Path, default=Path("pesos"))
+    opciones.add_argument("--carpeta", type=Path)
+    copias = opciones.add_mutually_exclusive_group()
+    copias.add_argument("--respaldo", type=Path)
+    copias.add_argument("--sin-respaldo", action="store_true")
     inicio = opciones.add_mutually_exclusive_group()
     inicio.add_argument("--pesos-main", type=Path)
     inicio.add_argument("--reanudar", action="store_true")
     opciones.add_argument("--lote", type=int, default=32)
     opciones.add_argument("--longitud", type=int, default=128)
-    opciones.add_argument("--espera", type=int, default=0)
+    opciones.add_argument("--espera", type=int)
     opciones.add_argument("--epocas", type=int, default=20)
     opciones.add_argument(
         "--pasos", type=int, default=0, help="Pasos adicionales en esta sesión, 0 sin límite"
@@ -52,6 +58,8 @@ def argumentos():
         opciones.error("Revisa los tamaños, intervalos y tasa de aprendizaje.")
     if parametros.pesos_main and parametros.perfil != "original":
         opciones.error("--pesos-main requiere --perfil original.")
+    if parametros.espera is None:
+        parametros.espera = 0 if parametros.perfil == "original" else 5
     return parametros
 
 
@@ -135,10 +143,108 @@ def en_cpu(valor):
     return valor
 
 
-def guardar(ruta, estado):
+def copiar(origen, destino):
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    temporal = destino.with_suffix(destino.suffix + ".tmp")
+    shutil.copyfile(origen, temporal)
+    if temporal.stat().st_size != origen.stat().st_size:
+        raise OSError(f"Copia incompleta de {origen.name}")
+    temporal.replace(destino)
+
+
+def respaldar(ruta, respaldo):
+    if respaldo is None:
+        return
+    try:
+        copiar(ruta, respaldo / ruta.name)
+        print(f"Respaldo en {respaldo / ruta.name}", flush=True)
+    except OSError as error:
+        print(f"AVISO: falló el respaldo de {ruta.name}. Conserva {ruta}. {error}", flush=True)
+
+
+def guardar(ruta, estado, respaldo):
     temporal = ruta.with_suffix(".tmp")
     torch.save(en_cpu(estado), temporal)
     temporal.replace(ruta)
+    respaldar(ruta, respaldo)
+
+
+def empaquetar(carpeta, clasico, respaldo):
+    archivos = ["config.py", "model.py", "inference.py", "dataset.py"]
+    archivos.extend(["tokenizer_en.json", "tokenizer_es.json"] if clasico else ["bpe.json"])
+    paquete = carpeta / "traductor.zip"
+    temporal = paquete.with_suffix(".zip.tmp")
+    with zipfile.ZipFile(temporal, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as comprimido:
+        comprimido.write(carpeta / "mejor.pt", "mejor.pt")
+        for nombre in archivos:
+            comprimido.write(Path(__file__).parent / nombre, nombre)
+        comprimido.writestr(
+            "requirements.txt", "torch>=2.6\ntokenizers==0.22.2\npyarrow>=17\nsacrebleu>=2.4,<3\n"
+        )
+    temporal.replace(paquete)
+    print(f"Descarga para inferencia: {paquete}", flush=True)
+    respaldar(paquete, respaldo)
+
+
+def recuperar(carpeta, respaldo, nombre, firma):
+    candidatos = [carpeta / nombre]
+    if respaldo is not None:
+        candidatos.append(respaldo / nombre)
+    elegido = estado = None
+    encontrados = False
+    for ruta in candidatos:
+        if not ruta.is_file():
+            continue
+        encontrados = True
+        try:
+            with zipfile.ZipFile(ruta) as archivo:
+                if archivo.testzip() is not None:
+                    raise zipfile.BadZipFile("Error de integridad")
+            actual = torch.load(ruta, map_location="cpu", weights_only=True)
+        except (zipfile.BadZipFile, OSError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
+            print(f"No se pudo leer {ruta}: {error}", flush=True)
+            continue
+        if actual.get("firma") != firma:
+            raise ValueError(
+                f"{ruta} pertenece a otra configuración. Usa una carpeta y respaldo distintos."
+            )
+        if estado is None or actual["paso"] > estado["paso"]:
+            elegido, estado = ruta, actual
+    if encontrados and estado is None:
+        raise ValueError(f"No hay copia íntegra de {nombre}. Se conservaron los archivos.")
+    if elegido is not None and elegido.parent != carpeta:
+        copiar(elegido, carpeta / nombre)
+        print(f"Recuperado desde {elegido}", flush=True)
+    return estado
+
+
+def ubicaciones(parametros):
+    colab = Path("/content")
+    local = colab / "pesos" if colab.is_dir() else Path("pesos")
+    carpeta = (parametros.carpeta or local).resolve()
+    carpeta.mkdir(parents=True, exist_ok=True)
+    unidad = colab / "drive/MyDrive"
+    respaldo = parametros.respaldo
+    if not parametros.sin_respaldo and respaldo is None and parametros.carpeta is None and unidad.is_dir():
+        respaldo = (
+            unidad / "Traductor_TPU" / ("original" if parametros.perfil == "original" else "bilingue_v2")
+        )
+    if respaldo is not None:
+        respaldo = respaldo.resolve()
+        if carpeta == respaldo:
+            raise ValueError("Usa una carpeta de respaldo distinta de la local.")
+        if respaldo.is_relative_to(colab / "drive") and not unidad.is_dir():
+            raise FileNotFoundError("Monta Google Drive antes de usarlo como respaldo.")
+        respaldo.mkdir(parents=True, exist_ok=True)
+    print(f"Pesos locales en {carpeta}", flush=True)
+    if respaldo is not None:
+        print(f"Copias de seguridad en {respaldo}", flush=True)
+    elif colab.is_dir():
+        print(
+            "AVISO: sin respaldo. Los archivos locales se pierden al eliminar el entorno de Colab.",
+            flush=True,
+        )
+    return carpeta, respaldo
 
 
 def entrenar(parametros):
@@ -147,12 +253,9 @@ def entrenar(parametros):
     tpu = dispositivo.type == "tpu"
     mixto = tpu and not parametros.fp32
     torch.manual_seed(parametros.semilla)
-    carpeta = parametros.carpeta
-    carpeta.mkdir(parents=True, exist_ok=True)
+    carpeta, respaldo = ubicaciones(parametros)
     ultimo = carpeta / "ultimo.pt"
     mejor = carpeta / "mejor.pt"
-    if not parametros.reanudar and (ultimo.exists() or mejor.exists()):
-        raise FileExistsError("Usa --reanudar o elige otra --carpeta para evitar sobrescribir pesos.")
     tipo = "original" if ajustes.clasico else "bpe"
     ingles, espanol, huella = tokenizadores(tipo)
     modelo = Traductor(ajustes, ingles.get_vocab_size(), espanol.get_vocab_size())
@@ -167,6 +270,8 @@ def entrenar(parametros):
     pares = leer_pares(parametros.archivo)
     firma = {
         "ajustes": asdict(ajustes),
+        "direcciones": ["en-es"] if ajustes.clasico else ["en-es", "es-en"],
+        "version_datos": 2,
         "vocabulario": huella,
         "lote": parametros.lote,
         "semilla": parametros.semilla,
@@ -174,18 +279,29 @@ def entrenar(parametros):
         "calentamiento": parametros.calentamiento,
         "datos": hashlib.sha256(repr(pares).encode()).hexdigest(),
     }
-    estado = None
-    if parametros.reanudar:
-        if not ultimo.is_file():
-            raise FileNotFoundError(f"No hay un entrenamiento para reanudar en {ultimo}.")
-        estado = torch.load(ultimo, map_location="cpu", weights_only=True)
-        if estado["firma"] != firma:
-            raise ValueError(
-                "Los parámetros, los datos o los tokenizadores cambiaron desde el último guardado."
-            )
+    estado = recuperar(carpeta, respaldo, ultimo.name, firma)
+    if parametros.reanudar and estado is None:
+        raise FileNotFoundError(f"No hay un entrenamiento para reanudar en {ultimo}.")
+    if estado is not None and parametros.pesos_main:
+        raise FileExistsError(
+            "La carpeta ya contiene un entrenamiento. Omite --pesos-main para reanudarlo."
+        )
+    anterior = recuperar(carpeta, respaldo, mejor.name, firma)
+    if estado is None and anterior is not None:
+        raise FileExistsError(
+            "Hay pesos de inferencia sin optimizador. Recupera ultimo.pt o cambia de carpeta."
+        )
+    if estado is not None:
         modelo.load_state_dict(estado["modelo"])
+        if anterior is not None:
+            empaquetar(carpeta, ajustes.clasico, respaldo)
+        if estado["epoca"] >= parametros.epocas:
+            print(f"Ya se completaron {estado['epoca']} épocas.", flush=True)
+            return
+    del anterior
     entrenamiento, validacion = (
-        preparar(grupo, ingles, espanol, ajustes.longitud) for grupo in separar(pares)
+        preparar(grupo, ingles, espanol, ajustes.longitud, bilingue=not ajustes.clasico)
+        for grupo in separar(pares)
     )
     del pares
     modelo.to(dispositivo)
@@ -213,10 +329,12 @@ def entrenar(parametros):
     perdida, actualizar = pasos_modelo(modelo, optimizador, mixto, tpu and not parametros.sin_compilar)
     limite = paso + parametros.pasos
     por_epoca = math.ceil(len(entrenamiento) / parametros.lote)
-    print(f"Inicio en paso {paso} | {por_epoca} lotes por época", flush=True)
+    objetivo = parametros.epocas * por_epoca
+    print(f"Inicio en paso {paso} | {por_epoca} lotes por época | objetivo {objetivo} pasos", flush=True)
     while epoca < parametros.epocas:
         inicio = time.perf_counter()
         totales = torch.zeros(2, device=dispositivo)
+        paso_inicial = paso
         for lote in lotes(entrenamiento, parametros.lote, parametros.semilla + epoca, desde):
             valor = tasa_actual(paso + 1, parametros.tasa, parametros.calentamiento)
             tasa.copy_(torch.tensor(valor), non_blocking=tpu)
@@ -235,17 +353,24 @@ def entrenar(parametros):
                 duracion = time.perf_counter() - inicio
                 if not math.isfinite(acumulada):
                     raise FloatingPointError("Pérdida no finita. Se conserva el último guardado válido.")
+                velocidad = (paso - paso_inicial) / duracion
                 print(
-                    f"Época {epoca + 1} | paso {paso} | pérdida {acumulada / tokens:.4f} | "
-                    f"tasa {valor:.2e} | {tokens / duracion:.0f} tokens destino/s",
+                    f"Época {epoca + 1}/{parametros.epocas} | paso {paso}/{objetivo} | pérdida {acumulada / tokens:.4f} | "
+                    f"tasa {valor:.2e} | {tokens / duracion:.0f} tokens destino/s | {velocidad:.2f} pasos/s",
                     flush=True,
                 )
                 if tpu and (paso == 1 or guardar_ahora):
                     informar_memoria()
                 totales.zero_()
+                paso_inicial = paso
                 inicio = time.perf_counter()
             if fin_epoca:
-                resultado = validar(modelo, perdida, validacion, parametros.lote, dispositivo)
+                grupos = (validacion,) if ajustes.clasico else validacion.chunk(2)
+                resultados = {}
+                for direccion, grupo in zip(firma["direcciones"], grupos):
+                    resultados[direccion] = validar(modelo, perdida, grupo, parametros.lote, dispositivo)
+                    print(f"Validación {direccion}: {resultados[direccion]:.4f}", flush=True)
+                resultado = sum(resultados.values()) / len(resultados)
                 if not math.isfinite(resultado):
                     raise FloatingPointError("Pérdida de validación no finita.")
                 print(f"Validación: {resultado:.4f}", flush=True)
@@ -253,7 +378,17 @@ def entrenar(parametros):
                 desde = 0
                 if resultado < minimo:
                     minimo = resultado
-                    guardar(mejor, {"modelo": modelo.state_dict(), "firma": firma, "paso": paso})
+                    guardar(
+                        mejor,
+                        {
+                            "modelo": modelo.state_dict(),
+                            "firma": firma,
+                            "paso": paso,
+                            "validacion": resultados,
+                        },
+                        respaldo,
+                    )
+                    empaquetar(carpeta, ajustes.clasico, respaldo)
             if guardar_ahora:
                 guardar(
                     ultimo,
@@ -268,6 +403,7 @@ def entrenar(parametros):
                         "azar": torch.get_rng_state(),
                         "azar_tpu": torch.tpu.get_rng_state() if tpu else None,
                     },
+                    respaldo,
                 )
                 print(f"Guardado en {ultimo}", flush=True)
                 inicio = time.perf_counter()

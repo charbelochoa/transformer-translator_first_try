@@ -9,7 +9,16 @@ os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 import torch
 
 from config import Configuracion
-from dataset import FIN, INICIO, RELLENO, leer_pares, separar, tokenizadores
+from dataset import (
+    DESCONOCIDO,
+    DIRECCIONES,
+    FIN,
+    INICIO,
+    RELLENO,
+    leer_pares,
+    separar,
+    tokenizadores,
+)
 from model import Traductor
 
 
@@ -26,7 +35,10 @@ def cargar(ruta, dispositivo):
 
 
 class Sesion:
-    def __init__(self, modelo):
+    def __init__(self, modelo, direccion="en-es"):
+        if direccion not in DIRECCIONES or (modelo.ajustes.clasico and direccion != "en-es"):
+            raise ValueError("El modelo no admite esa dirección de traducción.")
+        self.marca = INICIO if modelo.ajustes.clasico else DIRECCIONES[direccion]
         self.modelo = modelo
         self.dispositivo = modelo.origen.weight.device
         self.cache = {}
@@ -36,7 +48,7 @@ class Sesion:
         self.memoria = None
         self.visibles = None
         if modelo.ajustes.espera:
-            self.leer(INICIO)
+            self.leer(self.marca)
 
     def tensor(self, valores):
         return torch.tensor([valores], dtype=torch.long, device=self.dispositivo)
@@ -54,7 +66,10 @@ class Sesion:
         salida = self.modelo.decodificar(
             self.tensor([anterior]), self.memoria, self.visibles, paso, self.cache
         )[0, -1]
-        salida[[INICIO, RELLENO]] = -torch.inf
+        excluidos = [INICIO, RELLENO]
+        if not self.modelo.ajustes.clasico:
+            excluidos.extend([DESCONOCIDO, *DIRECCIONES.values()])
+        salida[excluidos] = -torch.inf
         siguiente = int(salida.argmax())
         if siguiente == FIN:
             self.terminada = True
@@ -83,51 +98,65 @@ class Sesion:
                 raise ValueError("Se requieren pesos entrenados con --espera para recibir fragmentos.")
             if len(tokens) + 2 > ajustes.longitud:
                 raise ValueError("Entrada demasiado larga. Divide el texto en frases.")
-            self.memoria, self.visibles = self.modelo.codificar(self.tensor([INICIO, *tokens, FIN]))
+            self.memoria, self.visibles = self.modelo.codificar(self.tensor([self.marca, *tokens, FIN]))
         if final:
             while not self.terminada:
                 self.escribir()
         return self.generados.copy()
 
 
-def traducir(modelo, ingles, espanol, texto):
-    tokens = ingles.encode(texto).ids
-    return espanol.decode(Sesion(modelo).recibir(tokens, final=True), skip_special_tokens=False)
+def seleccionar(ingles, espanol, direccion):
+    return (ingles, espanol) if direccion == "en-es" else (espanol, ingles)
 
 
-def flujo(modelo, ingles, espanol, lineas):
+def traducir(modelo, ingles, espanol, texto, direccion="en-es"):
+    entrada, salida = seleccionar(ingles, espanol, direccion)
+    tokens = entrada.encode(texto).ids
+    resultado = Sesion(modelo, direccion).recibir(tokens, final=True)
+    return salida.decode(resultado, skip_special_tokens=False)
+
+
+def flujo(modelo, ingles, espanol, lineas, direccion="en-es"):
     if not modelo.ajustes.espera:
         raise ValueError("Entrena con --espera 5 antes de usar --flujo.")
-    sesion = Sesion(modelo)
+    entrada, salida = seleccionar(ingles, espanol, direccion)
+    sesion = Sesion(modelo, direccion)
     for linea in lineas:
         fragmento = linea.strip()
         if not fragmento:
             break
         texto = (" " if sesion.leidos > 1 else "") + fragmento
-        resultado = sesion.recibir(ingles.encode(texto).ids)
-        print(espanol.decode(resultado, skip_special_tokens=False).rstrip("\ufffd"), flush=True)
+        resultado = sesion.recibir(entrada.encode(texto).ids)
+        print(salida.decode(resultado, skip_special_tokens=False).rstrip("\ufffd"), flush=True)
         if sesion.terminada:
             return
-    print(espanol.decode(sesion.recibir([], final=True), skip_special_tokens=False))
+    print(salida.decode(sesion.recibir([], final=True), skip_special_tokens=False))
 
 
-def evaluar(modelo, ingles, espanol, cantidad, archivo):
+def evaluar(modelo, ingles, espanol, cantidad, archivo, direccion="en-es"):
     import sacrebleu
 
     _, validacion = separar(leer_pares(archivo))
     predicciones, referencias = [], []
     inicio = perf_counter()
-    for origen, referencia in validacion:
-        if len(ingles.encode(origen).ids) + 2 > modelo.ajustes.longitud:
+    entrada, salida = seleccionar(ingles, espanol, direccion)
+    for par in validacion:
+        origen, referencia = seleccionar(*par, direccion)
+        if len(entrada.encode(origen).ids) + 2 > modelo.ajustes.longitud:
             continue
-        predicciones.append(traducir(modelo, ingles, espanol, origen))
+        if (
+            len(salida.encode(referencia).ids) + (1 if modelo.ajustes.clasico else 2)
+            > modelo.ajustes.longitud
+        ):
+            continue
+        predicciones.append(traducir(modelo, ingles, espanol, origen, direccion))
         referencias.append(referencia)
         if len(referencias) >= cantidad:
             break
     if not referencias:
         raise ValueError("No hay frases de validación con esa longitud.")
     segundos = perf_counter() - inicio
-    print(f"{len(referencias)} frases | {1000 * segundos / len(referencias):.1f} ms/frase")
+    print(f"{direccion} | {len(referencias)} frases | {1000 * segundos / len(referencias):.1f} ms/frase")
     print(sacrebleu.corpus_bleu(predicciones, [referencias]))
     print(sacrebleu.corpus_chrf(predicciones, [referencias]))
 
@@ -137,6 +166,7 @@ if __name__ == "__main__":
     opciones.add_argument("pesos", type=Path)
     opciones.add_argument("--dispositivo", choices=["cpu", "cuda"], default="cpu")
     opciones.add_argument("--archivo", type=Path)
+    opciones.add_argument("--direccion", choices=list(DIRECCIONES), default="en-es")
     modo = opciones.add_mutually_exclusive_group(required=True)
     modo.add_argument("--texto")
     modo.add_argument("--flujo", action="store_true")
@@ -144,10 +174,10 @@ if __name__ == "__main__":
     argumentos = opciones.parse_args()
     componentes = cargar(argumentos.pesos, argumentos.dispositivo)
     if argumentos.flujo:
-        flujo(*componentes, sys.stdin)
+        flujo(*componentes, sys.stdin, argumentos.direccion)
     elif argumentos.texto:
-        print(traducir(*componentes, argumentos.texto))
+        print(traducir(*componentes, argumentos.texto, argumentos.direccion))
     elif argumentos.evaluar and argumentos.evaluar > 0:
-        evaluar(*componentes, argumentos.evaluar, argumentos.archivo)
+        evaluar(*componentes, argumentos.evaluar, argumentos.archivo, argumentos.direccion)
     else:
         opciones.error("Proporciona un texto o un número positivo de ejemplos.")
