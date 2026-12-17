@@ -1,35 +1,30 @@
-from pathlib import Path
-
-def get_config():
-    return {
-        "batch_size": 8,
-        "num_epochs": 20,
-        "lr": 10**-4,
-        "seq_len": 350,
-        "d_model": 512,
-        "datasource": 'opus_books',
-        "lang_src": "en",
-        "lang_tgt": "es",
-        "model_folder": "weights",
-        "model_basename": "tmodel_",
-        "preload": None,
-        "tokenizer_file": "tokenizer_{0}.json",
-        "experiment_name": "runs/tmodel"
-    }
-
-def get_weights_file_path(config, epoch: str):
-    model_folder = config['model_folder']
-    model_basename= config['model_basename']
-    model_filename = f"{model_basename}{epoch}.pt"
-    return str(Path('.')/model_folder/model_filename)
+from dataclasses import dataclass
 
 
+@dataclass(frozen=True)
+class Configuracion:
+    longitud: int = 128
+    dimension: int = 384
+    cabezas: int = 6
+    capas_origen: int = 4
+    capas_destino: int = 2
+    interior: int = 1024
+    abandono: float = 0.1
+    espera: int = 0
+    clasico: bool = False
 
-def latest_weights_file_path(config):
-    model_folder = f"{config['datasource']}_{config['model_folder']}"
-    model_filename = f"{config['model_basename']}*"
-    weights_files = list(Path(model_folder).glob(model_filename))
-    if len(weights_files) == 0:
-        return None
-    weights_files.sort()
-    return str(weights_files[-1])
+    def __post_init__(self):
+        if self.dimension % self.cabezas or self.dimension % 2:
+            raise ValueError("La dimensión debe ser par y divisible entre las cabezas.")
+        if self.longitud < 3 or not 0 <= self.espera <= self.longitud - 2:
+            raise ValueError("Revisa la longitud y la espera del modelo.")
+
+
+def configurar(perfil, longitud, espera):
+    if perfil == "original":
+        if longitud > 350 or espera:
+            raise ValueError("El modelo original requiere longitud ≤ 350 y espera 0.")
+        return Configuracion(longitud, 512, 8, 6, 6, 2048, clasico=True)
+    if perfil == "prueba":
+        return Configuracion(longitud, 64, 4, 1, 1, 128, espera=espera)
+    return Configuracion(longitud=longitud, espera=espera)

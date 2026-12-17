@@ -1,0 +1,6 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+torch-tpu==0.3.0
+tokenizers==0.22.2
+pyarrow>=17
+sacrebleu>=2.4,<3

@@ -1,173 +1,279 @@
-#/---- Loop de Entrenamiento ----/
-import torch
-import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader, random_split
-from datasets import load_dataset
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
-from tokenizers.trainers import WordLevelTrainer
-from tokenizers.pre_tokenizers import Whitespace
+import argparse
+import hashlib
+import math
+import time
+from dataclasses import asdict
 from pathlib import Path
-from model import build_transformer
-from torch.utils.tensorboard import SummaryWriter
-from tqdm import tqdm
-import warnings
-from config import get_config, get_weights_file_path, latest_weights_file_path
 
-from dataset import BillingualDataset, causal_mask
+import torch
+from torch.nn import functional as funciones
 
-def get_all_sentences(ds, lang):
-    for item in ds:
-        yield item['translation'][lang]
+from config import configurar
+from dataset import RELLENO, leer_pares, lotes, preparar, separar, tokenizadores
+from model import Traductor
 
-def get_or_build_tokenzier(config, ds, lang):
-    tokenizer_path = Path(config['tokenizer_file'].format(lang))
-    if not Path.exists(tokenizer_path):
-        tokenizer = Tokenizer(WordLevel(unk_token="[UNK]"))
-        tokenizer.pre_tokenizer = Whitespace()
-        trainer = WordLevelTrainer(special_tokens=["[UNK]", "[PAD]", "[SOS]", "[EOS]"], min_frequency=2)
-        tokenizer.train_from_iterator(get_all_sentences(ds,lang), trainer=trainer)
-        tokenizer.save(str(tokenizer_path))
-    else:
-        tokenizer = Tokenizer.from_file(str(tokenizer_path))
-    return tokenizer
-    
 
-def get_ds(config):
-    ds_raw = load_dataset("Helsinki-NLP/opus_books", f'{config["lang_src"]}-{config["lang_tgt"]}', split="train")
-
-    #Build tokenizer
-
-    tokenizer_src = get_or_build_tokenzier(config, ds_raw, config['lang_src'])
-    tokenizer_tgt = get_or_build_tokenzier(config, ds_raw, config['lang_tgt'])
-
-        
-    ds_raw = ds_raw.filter(
-        lambda item:
-            len(tokenizer_src.encode(item["translation"][config["lang_src"]]).ids) <= config["seq_len"] - 2
-            and len(tokenizer_tgt.encode(item["translation"][config["lang_tgt"]]).ids) <= config["seq_len"] - 1
+def argumentos():
+    opciones = argparse.ArgumentParser()
+    opciones.add_argument("--dispositivo", choices=["tpu", "cpu"], default="tpu")
+    opciones.add_argument("--perfil", choices=["moderno", "original", "prueba"], default="moderno")
+    opciones.add_argument("--archivo", type=Path)
+    opciones.add_argument("--carpeta", type=Path, default=Path("pesos"))
+    inicio = opciones.add_mutually_exclusive_group()
+    inicio.add_argument("--pesos-main", type=Path)
+    inicio.add_argument("--reanudar", action="store_true")
+    opciones.add_argument("--lote", type=int, default=32)
+    opciones.add_argument("--longitud", type=int, default=128)
+    opciones.add_argument("--espera", type=int, default=0)
+    opciones.add_argument("--epocas", type=int, default=20)
+    opciones.add_argument(
+        "--pasos", type=int, default=0, help="Pasos adicionales en esta sesión, 0 sin límite"
     )
+    opciones.add_argument("--tasa", type=float, default=0.0005)
+    opciones.add_argument("--calentamiento", type=int, default=1000)
+    opciones.add_argument("--semilla", type=int, default=42)
+    opciones.add_argument("--informar", type=int, default=50)
+    opciones.add_argument("--guardar", type=int, default=500)
+    opciones.add_argument("--sin-compilar", action="store_true")
+    opciones.add_argument("--fp32", action="store_true")
+    parametros = opciones.parse_args()
+    if (
+        min(
+            parametros.lote,
+            parametros.epocas,
+            parametros.informar,
+            parametros.guardar,
+            parametros.calentamiento,
+            parametros.tasa,
+        )
+        <= 0
+        or parametros.pasos < 0
+    ):
+        opciones.error("Revisa los tamaños, intervalos y tasa de aprendizaje.")
+    if parametros.pesos_main and parametros.perfil != "original":
+        opciones.error("--pesos-main requiere --perfil original.")
+    return parametros
 
 
-
-    # Keep 90% of the dataset for training and 10% for validation
-    train_ds_size = int(0.9 * len(ds_raw))
-    val_ds_size = len(ds_raw) - train_ds_size
-    train_ds_raw, val_ds_raw = random_split(ds_raw, [train_ds_size, val_ds_size])
-
-
-    train_ds = BillingualDataset(train_ds_raw, tokenizer_src, tokenizer_tgt, config['lang_src'], config['lang_tgt'], config['seq_len'])
-    val_ds = BillingualDataset(val_ds_raw, tokenizer_src, tokenizer_tgt, config['lang_src'], config['lang_tgt'], config['seq_len'])
-
-
-    max_len_src = 0 
-    max_len_tgt = 0 
-
-    for item in ds_raw:
-        src_ids = tokenizer_src.encode(item['translation'][config['lang_src']]).ids
-        tgt_ids = tokenizer_tgt.encode(item['translation'][config['lang_tgt']]).ids
-        max_len_src = max(max_len_src, len(src_ids))
-        max_len_tgt = max(max_len_tgt, len(tgt_ids))
+def elegir_dispositivo(nombre):
+    if nombre == "tpu":
+        if not hasattr(torch, "tpu") or not torch.tpu.is_available():
+            raise RuntimeError("No se detectó una TPU. Verifica TorchTPU y el entorno v5e-1.")
+        if torch.tpu.device_count() != 1:
+            raise RuntimeError("Selecciona una TPU v5e-1 de un solo chip.")
+        propiedades = torch.tpu.get_device_properties(0)
+        print(
+            f"{propiedades.name} | HBM total: {propiedades.hbm_bytes_per_device / 2**30:.1f} GiB",
+            flush=True,
+        )
+    return torch.device(nombre)
 
 
-    print(f'Tamaño maximo para de frase de entrada: {max_len_src}')
-    print(f'Tamaño maximo para de frase de target: {max_len_tgt}')
+def informar_memoria():
+    try:
+        from libtpu.sdk import tpumonitoring
+
+        memoria = tpumonitoring.get_metric("hbm_util")
+        print(f"HBM | {memoria.description()} | {memoria.data()}", flush=True)
+    except (ImportError, RuntimeError, AttributeError, ValueError, OSError) as error:
+        print(f"Sin métrica de memoria: {error}", flush=True)
 
 
-    train_dataloader = DataLoader(train_ds, batch_size=config['batch_size'], shuffle=True)
-    val_dataloader = DataLoader(val_ds, batch_size=1, shuffle=True)
+def tasa_actual(paso, maxima, calentamiento):
+    return maxima * min(paso / calentamiento, math.sqrt(calentamiento / paso))
 
 
-
-    return train_dataloader, val_dataloader, tokenizer_src, tokenizer_tgt
-
-
-
-def get_model(config, vocab_src_len, vocab_tgt_len):
-    model = build_transformer(vocab_src_len, vocab_tgt_len, config['seq_len'],config['seq_len'], d_model=config['d_model'])
-    return model
-
-
-
-def train_model(config):
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print (f'Usando dispositivo: {device}')
-
-
-    Path(config['model_folder']).mkdir(parents=True, exist_ok=True)
-
-    train_data_loader, val_data_loader, tokenizer_src, tokenizer_tgt = get_ds(config)
-    model = get_model(config, tokenizer_src.get_vocab_size(), tokenizer_tgt.get_vocab_size()).to(device)
-
-    writer = SummaryWriter(config['experiment_name'])
+def calcular(modelo, lote, mixto):
+    origen, destino, etiquetas = lote.unbind(1)
+    with torch.autocast(lote.device.type, dtype=torch.bfloat16, enabled=mixto):
+        puntajes = modelo(origen, destino)
+    suma = funciones.cross_entropy(
+        puntajes.float().flatten(0, 1),
+        etiquetas.reshape(-1),
+        ignore_index=RELLENO,
+        label_smoothing=0.1,
+        reduction="sum",
+    )
+    cantidad = (etiquetas != RELLENO).sum().float()
+    return suma, cantidad
 
 
-    #AdamW optimizer con PyTorch
-    optimizer = torch.optim.Adam(model.parameters(), lr=config['lr'])
+def pasos_modelo(modelo, optimizador, mixto, compilar):
+    def perdida(lote):
+        return calcular(modelo, lote, mixto)
 
-    initial_epoch = 0
-    global_step = 0
-    preload = config['preload']
+    def actualizar():
+        torch.nn.utils.clip_grad_norm_(modelo.parameters(), 1.0, foreach=False)
+        optimizador.step()
 
-    if config['preload']:
-        model_filename = get_weights_file_path(config, config['preload'])
-        print(f'Cargando pesos desde: {model_filename}')
-        state = torch.load(model_filename)
-        model.load_state_dict(state['model_state_dict'])
-        initial_epoch = state['epoch'] + 1
-        global_step = state['global_step']
-        optimizer.load_state_dict(state['optimizer_state_dict'])
+    if compilar:
+        perdida = torch.compile(perdida, backend="tpu", dynamic=False)
+        actualizar = torch.compile(actualizar, backend="tpu", dynamic=False)
+    return perdida, actualizar
 
 
-    loss_fn = nn.CrossEntropyLoss(ignore_index=tokenizer_tgt.token_to_id('[PAD]'), label_smoothing=0.1).to(device)
+@torch.no_grad()
+def validar(modelo, calcular_perdida, datos, tamano, dispositivo):
+    modelo.eval()
+    total = torch.zeros(2, device=dispositivo)
+    for lote in lotes(datos, tamano):
+        total.add_(
+            torch.stack(calcular_perdida(lote.to(dispositivo, non_blocking=dispositivo.type == "tpu")))
+        )
+    suma, cantidad = total.cpu().tolist()
+    modelo.train()
+    return suma / cantidad
 
 
-    for epoch in range(initial_epoch, config['num_epochs']):
-        model.train()
-        batch_iterator = tqdm(train_data_loader, desc=f'Epoch {epoch: 02d}')
-        for batch in batch_iterator:
-            encoder_input = batch['encoder_input'].to(device)
-            decoder_input = batch['decoder_input'].to(device)
-            encoder_mask = batch['encoder_mask'].to(device)
-            decoder_mask = batch['decoder_mask'].to(device)
+def en_cpu(valor):
+    if torch.is_tensor(valor):
+        return valor.detach().cpu()
+    if isinstance(valor, dict):
+        return {clave: en_cpu(elemento) for clave, elemento in valor.items()}
+    if isinstance(valor, list):
+        return [en_cpu(elemento) for elemento in valor]
+    return valor
 
 
-            encoder_output = model.encode(encoder_input, encoder_mask)
-            decoder_output = model.decode(encoder_output, encoder_mask, decoder_input, decoder_mask)
-            proj_output = model.project(decoder_output)
+def guardar(ruta, estado):
+    temporal = ruta.with_suffix(".tmp")
+    torch.save(en_cpu(estado), temporal)
+    temporal.replace(ruta)
 
 
+def entrenar(parametros):
+    ajustes = configurar(parametros.perfil, parametros.longitud, parametros.espera)
+    dispositivo = elegir_dispositivo(parametros.dispositivo)
+    tpu = dispositivo.type == "tpu"
+    mixto = tpu and not parametros.fp32
+    torch.manual_seed(parametros.semilla)
+    carpeta = parametros.carpeta
+    carpeta.mkdir(parents=True, exist_ok=True)
+    ultimo = carpeta / "ultimo.pt"
+    mejor = carpeta / "mejor.pt"
+    if not parametros.reanudar and (ultimo.exists() or mejor.exists()):
+        raise FileExistsError("Usa --reanudar o elige otra --carpeta para evitar sobrescribir pesos.")
+    tipo = "original" if ajustes.clasico else "bpe"
+    ingles, espanol, huella = tokenizadores(tipo)
+    modelo = Traductor(ajustes, ingles.get_vocab_size(), espanol.get_vocab_size())
+    if parametros.pesos_main:
+        antiguos = torch.load(parametros.pesos_main, map_location="cpu", weights_only=True)
+        modelo.cargar_original(antiguos["model_state_dict"])
+        del antiguos
+    print(
+        f"{dispositivo} | {'BF16' if mixto else 'FP32'} | {sum(p.numel() for p in modelo.parameters()):,} parámetros",
+        flush=True,
+    )
+    pares = leer_pares(parametros.archivo)
+    firma = {
+        "ajustes": asdict(ajustes),
+        "vocabulario": huella,
+        "lote": parametros.lote,
+        "semilla": parametros.semilla,
+        "tasa": parametros.tasa,
+        "calentamiento": parametros.calentamiento,
+        "datos": hashlib.sha256(repr(pares).encode()).hexdigest(),
+    }
+    estado = None
+    if parametros.reanudar:
+        if not ultimo.is_file():
+            raise FileNotFoundError(f"No hay un entrenamiento para reanudar en {ultimo}.")
+        estado = torch.load(ultimo, map_location="cpu", weights_only=True)
+        if estado["firma"] != firma:
+            raise ValueError(
+                "Los parámetros, los datos o los tokenizadores cambiaron desde el último guardado."
+            )
+        modelo.load_state_dict(estado["modelo"])
+    entrenamiento, validacion = (
+        preparar(grupo, ingles, espanol, ajustes.longitud) for grupo in separar(pares)
+    )
+    del pares
+    modelo.to(dispositivo)
+    tasa = torch.zeros((), device=dispositivo)
+    optimizador = torch.optim.AdamW(
+        modelo.parameters(),
+        lr=tasa,
+        betas=(0.9, 0.98),
+        weight_decay=0.01,
+        capturable=tpu,
+        foreach=False,
+    )
+    paso = epoca = desde = 0
+    minimo = math.inf
+    if estado is not None:
+        estado["optimizador"]["param_groups"][0]["capturable"] = tpu
+        optimizador.load_state_dict(estado["optimizador"])
+        grupo = optimizador.param_groups[0]
+        grupo["lr"], grupo["capturable"] = tasa, tpu
+        paso, epoca, desde, minimo = (estado[clave] for clave in ("paso", "epoca", "desde", "minimo"))
+        torch.set_rng_state(estado["azar"])
+        if tpu and estado["azar_tpu"] is not None:
+            torch.tpu.set_rng_state(estado["azar_tpu"])
+        del estado
+    perdida, actualizar = pasos_modelo(modelo, optimizador, mixto, tpu and not parametros.sin_compilar)
+    limite = paso + parametros.pasos
+    por_epoca = math.ceil(len(entrenamiento) / parametros.lote)
+    print(f"Inicio en paso {paso} | {por_epoca} lotes por época", flush=True)
+    while epoca < parametros.epocas:
+        inicio = time.perf_counter()
+        totales = torch.zeros(2, device=dispositivo)
+        for lote in lotes(entrenamiento, parametros.lote, parametros.semilla + epoca, desde):
+            valor = tasa_actual(paso + 1, parametros.tasa, parametros.calentamiento)
+            tasa.copy_(torch.tensor(valor), non_blocking=tpu)
+            optimizador.zero_grad(set_to_none=True)
+            suma, cantidad = perdida(lote.to(dispositivo, non_blocking=dispositivo.type == "tpu"))
+            (suma / cantidad).backward()
+            actualizar()
+            totales.add_(torch.stack((suma.detach(), cantidad)))
+            paso += 1
+            desde += 1
+            terminar = parametros.pasos > 0 and paso == limite
+            fin_epoca = desde == por_epoca
+            guardar_ahora = paso % parametros.guardar == 0 or terminar or fin_epoca
+            if paso == 1 or paso % parametros.informar == 0 or guardar_ahora:
+                acumulada, tokens = totales.cpu().tolist()
+                duracion = time.perf_counter() - inicio
+                if not math.isfinite(acumulada):
+                    raise FloatingPointError("Pérdida no finita. Se conserva el último guardado válido.")
+                print(
+                    f"Época {epoca + 1} | paso {paso} | pérdida {acumulada / tokens:.4f} | "
+                    f"tasa {valor:.2e} | {tokens / duracion:.0f} tokens destino/s",
+                    flush=True,
+                )
+                if tpu and (paso == 1 or guardar_ahora):
+                    informar_memoria()
+                totales.zero_()
+                inicio = time.perf_counter()
+            if fin_epoca:
+                resultado = validar(modelo, perdida, validacion, parametros.lote, dispositivo)
+                if not math.isfinite(resultado):
+                    raise FloatingPointError("Pérdida de validación no finita.")
+                print(f"Validación: {resultado:.4f}", flush=True)
+                epoca += 1
+                desde = 0
+                if resultado < minimo:
+                    minimo = resultado
+                    guardar(mejor, {"modelo": modelo.state_dict(), "firma": firma, "paso": paso})
+            if guardar_ahora:
+                guardar(
+                    ultimo,
+                    {
+                        "firma": firma,
+                        "modelo": modelo.state_dict(),
+                        "optimizador": optimizador.state_dict(),
+                        "epoca": epoca,
+                        "paso": paso,
+                        "desde": desde,
+                        "minimo": minimo,
+                        "azar": torch.get_rng_state(),
+                        "azar_tpu": torch.tpu.get_rng_state() if tpu else None,
+                    },
+                )
+                print(f"Guardado en {ultimo}", flush=True)
+                inicio = time.perf_counter()
+            if terminar:
+                return
 
-            label = batch['label'].to(device)
 
-
-            loss = loss_fn(proj_output.view(-1, tokenizer_tgt.get_vocab_size()), label.view(-1))
-            batch_iterator.set_postfix({f'loss': f'{loss.item():6.3f}'})
-
-
-            #Log loss
-            writer.add_scalar('train loss', loss.item(), global_step)
-            writer.flush()
-
-            #Backpropagation
-            loss.backward()
-            optimizer.step()
-            optimizer.zero_grad()
-
-            global_step += 1
-
-
-        #Save model weights
-        model_filename = get_weights_file_path(config, f'{epoch:02d}')
-        torch.save({
-            'epoch': epoch,
-            'global_step': global_step,
-            'model_state_dict': model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict()
-        }, model_filename)
-
-
-if __name__ == '__main__':
-    warnings.filterwarnings("ignore")
-    config = get_config()
-    train_model(config)
+if __name__ == "__main__":
+    entrenar(argumentos())

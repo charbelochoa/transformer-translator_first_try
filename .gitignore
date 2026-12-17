@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+datos/
+pesos/
+weights/
+runs/
+.ipynb_checkpoints/
