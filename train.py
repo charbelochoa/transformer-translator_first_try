@@ -12,14 +12,22 @@ import torch
 from torch.nn import functional as funciones
 
 from config import configurar
-from dataset import RELLENO, leer_pares, lotes, preparar, separar, tokenizadores
+from dataset import (
+    RELLENO,
+    ampliar,
+    leer_pares,
+    lotes,
+    preparar,
+    separar,
+    tokenizadores,
+)
 from model import Traductor
 
 
 def argumentos():
     opciones = argparse.ArgumentParser()
     opciones.add_argument("--dispositivo", choices=["tpu", "cpu"], default="tpu")
-    opciones.add_argument("--perfil", choices=["moderno", "original", "prueba"], default="moderno")
+    opciones.add_argument("--perfil", choices=["v2", "moderno", "original", "prueba"], default="moderno")
     opciones.add_argument("--archivo", type=Path)
     opciones.add_argument("--carpeta", type=Path)
     copias = opciones.add_mutually_exclusive_group()
@@ -28,7 +36,7 @@ def argumentos():
     inicio = opciones.add_mutually_exclusive_group()
     inicio.add_argument("--pesos-main", type=Path)
     inicio.add_argument("--reanudar", action="store_true")
-    opciones.add_argument("--lote", type=int, default=32)
+    opciones.add_argument("--lote", type=int)
     opciones.add_argument("--longitud", type=int, default=128)
     opciones.add_argument("--espera", type=int)
     opciones.add_argument("--epocas", type=int, default=20)
@@ -39,10 +47,14 @@ def argumentos():
     opciones.add_argument("--calentamiento", type=int, default=1000)
     opciones.add_argument("--semilla", type=int, default=42)
     opciones.add_argument("--informar", type=int, default=50)
-    opciones.add_argument("--guardar", type=int, default=500)
+    opciones.add_argument("--guardar", type=int)
     opciones.add_argument("--sin-compilar", action="store_true")
     opciones.add_argument("--fp32", action="store_true")
     parametros = opciones.parse_args()
+    if parametros.guardar is None:
+        parametros.guardar = 5000 if parametros.perfil == "v2" else 500
+    if parametros.lote is None:
+        parametros.lote = 64 if parametros.perfil == "v2" else 32
     if (
         min(
             parametros.lote,
@@ -244,14 +256,15 @@ def recuperar(carpeta, respaldo, nombre, firma):
 def ubicaciones(parametros):
     colab = Path("/content")
     local = colab / "pesos" if colab.is_dir() else Path("pesos")
+    if parametros.perfil == "v2":
+        local = local.with_name("pesos_v2")
     carpeta = (parametros.carpeta or local).resolve()
     carpeta.mkdir(parents=True, exist_ok=True)
     unidad = colab / "drive/MyDrive"
     respaldo = parametros.respaldo
     if not parametros.sin_respaldo and respaldo is None and parametros.carpeta is None and unidad.is_dir():
-        respaldo = (
-            unidad / "Traductor_TPU" / ("original" if parametros.perfil == "original" else "bilingue_v2")
-        )
+        directorio = {"v2": "v2_44m", "original": "original"}.get(parametros.perfil, "bilingue_v2")
+        respaldo = unidad / "Traductor_TPU" / directorio
     if respaldo is not None:
         respaldo = respaldo.resolve()
         if carpeta == respaldo:
@@ -302,6 +315,18 @@ def entrenar(parametros):
         "calentamiento": parametros.calentamiento,
         "datos": hashlib.sha256(repr(pares).encode()).hexdigest(),
     }
+    if parametros.perfil == "v2" and parametros.archivo is None:
+        grupos_datos = ampliar(pares)
+        huella_datos = hashlib.sha256()
+        for grupo_datos in grupos_datos:
+            huella_datos.update(len(grupo_datos).to_bytes(8, "big"))
+            for par in grupo_datos:
+                huella_datos.update(repr(par).encode())
+        firma["datos"] = huella_datos.hexdigest()
+        firma["version_datos"] = 3
+        del grupo_datos
+    else:
+        grupos_datos = separar(pares)
     estado = recuperar(carpeta, respaldo, ultimo.name, firma)
     if parametros.reanudar and estado is None:
         raise FileNotFoundError(f"No hay un entrenamiento para reanudar en {ultimo}.")
@@ -324,9 +349,9 @@ def entrenar(parametros):
     del anterior
     entrenamiento, validacion = (
         preparar(grupo, ingles, espanol, ajustes.longitud, bilingue=not ajustes.clasico)
-        for grupo in separar(pares)
+        for grupo in grupos_datos
     )
-    del pares
+    del pares, grupos_datos
     modelo.to(dispositivo)
     tasa = torch.zeros((), device=dispositivo)
     optimizador = torch.optim.AdamW(

@@ -15,6 +15,7 @@ from dataset import (
     FIN,
     INICIO,
     RELLENO,
+    ampliar,
     leer_pares,
     separar,
     tokenizadores,
@@ -133,10 +134,11 @@ def flujo(modelo, ingles, espanol, lineas, direccion="en-es"):
     print(salida.decode(sesion.recibir([], final=True), skip_special_tokens=False))
 
 
-def evaluar(modelo, ingles, espanol, cantidad, archivo, direccion="en-es"):
+def evaluar(modelo, ingles, espanol, cantidad, archivo, direccion="en-es", corpus="libros"):
     import sacrebleu
 
-    _, validacion = separar(leer_pares(archivo))
+    pares = leer_pares(archivo)
+    validacion = ampliar(pares, solo_conversacion=True) if corpus == "tatoeba" else separar(pares)[1]
     predicciones, referencias = [], []
     inicio = perf_counter()
     entrada, salida = seleccionar(ingles, espanol, direccion)
@@ -156,7 +158,9 @@ def evaluar(modelo, ingles, espanol, cantidad, archivo, direccion="en-es"):
     if not referencias:
         raise ValueError("No hay frases de validación con esa longitud.")
     segundos = perf_counter() - inicio
-    print(f"{direccion} | {len(referencias)} frases | {1000 * segundos / len(referencias):.1f} ms/frase")
+    print(
+        f"{corpus} | {direccion} | {len(referencias)} frases | {1000 * segundos / len(referencias):.1f} ms/frase"
+    )
     print(sacrebleu.corpus_bleu(predicciones, [referencias]))
     print(sacrebleu.corpus_chrf(predicciones, [referencias]))
 
@@ -167,6 +171,7 @@ if __name__ == "__main__":
     opciones.add_argument("--dispositivo", choices=["cpu", "cuda"], default="cpu")
     opciones.add_argument("--archivo", type=Path)
     opciones.add_argument("--direccion", choices=list(DIRECCIONES), default="en-es")
+    opciones.add_argument("--corpus", choices=["libros", "tatoeba"], default="libros")
     modo = opciones.add_mutually_exclusive_group(required=True)
     modo.add_argument("--texto")
     modo.add_argument("--flujo", action="store_true")
@@ -178,6 +183,8 @@ if __name__ == "__main__":
     elif argumentos.texto:
         print(traducir(*componentes, argumentos.texto, argumentos.direccion))
     elif argumentos.evaluar and argumentos.evaluar > 0:
-        evaluar(*componentes, argumentos.evaluar, argumentos.archivo, argumentos.direccion)
+        evaluar(
+            *componentes, argumentos.evaluar, argumentos.archivo, argumentos.direccion, argumentos.corpus
+        )
     else:
         opciones.error("Proporciona un texto o un número positivo de ejemplos.")

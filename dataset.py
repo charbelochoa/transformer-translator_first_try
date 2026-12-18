@@ -1,8 +1,10 @@
 import argparse
 import hashlib
+import zipfile
 from pathlib import Path
 from urllib.request import urlretrieve
 
+import numpy as np
 import torch
 from pyarrow import parquet
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
@@ -59,6 +61,87 @@ def separar(pares):
     return entrenamiento, validacion
 
 
+FUENTES = {
+    "Tatoeba": ("v2023-04-12", "a26e7675cae64c93ce45e6cae48f38424bf26e0923cec9d7881b1fa2bb636227"),
+    "Europarl": ("v8", "cd251d77053242e187625e2b5a42c7a6a917e3f1f9c6d40324d7f77404e3d024"),
+}
+
+
+def fuente(nombre):
+    version, huella = FUENTES[nombre]
+    ruta = RAIZ / "datos" / f"{nombre}.zip"
+    ruta.parent.mkdir(exist_ok=True)
+    temporal = ruta.with_suffix(".part")
+    archivo = ruta if ruta.exists() else temporal
+    if archivo == temporal:
+        print(f"Descargando {nombre} {version}", flush=True)
+        urlretrieve(f"https://object.pouta.csc.fi/OPUS-{nombre}/{version}/moses/en-es.txt.zip", temporal)
+    with archivo.open("rb") as flujo:
+        if hashlib.file_digest(flujo, "sha256").hexdigest() != huella:
+            raise ValueError(f"Revisa la integridad de {archivo}")
+    if archivo == temporal:
+        temporal.replace(ruta)
+    with (
+        zipfile.ZipFile(ruta) as datos,
+        datos.open(f"{nombre}.en-es.en") as ingles,
+        datos.open(f"{nombre}.en-es.es") as espanol,
+    ):
+        for indice, (a, b) in enumerate(zip(ingles, espanol, strict=True)):
+            if nombre == "Europarl" and indice % 5 != 0:
+                continue
+            a, b = (" ".join(linea.decode("utf-8").split()) for linea in (a, b))
+            if (
+                not a
+                or not b
+                or max(len(a), len(b)) > 600
+                or max(len(a), len(b)) > 3 * min(len(a), len(b)) + 8
+            ):
+                continue
+            if a.casefold() == b.casefold() or not all(any(map(str.isalpha, texto)) for texto in (a, b)):
+                continue
+            yield a, b
+
+
+def claves(par):
+    return tuple(" ".join(texto.casefold().split()) for texto in par)
+
+
+def ampliar(libros, solo_conversacion=False):
+    entrenamiento, validacion = separar(libros)
+    conocidos = [set(), set()]
+    for par in libros:
+        for conjunto, clave in zip(conocidos, claves(par)):
+            conjunto.add(clave)
+    conversacion = []
+    protegidos = [set(), set()]
+    for par in fuente("Tatoeba"):
+        a, b = claves(par)
+        if a in conocidos[0] or b in conocidos[1] or a in protegidos[0] or b in protegidos[1]:
+            continue
+        if hashlib.sha256(a.encode()).digest()[0] < 6:
+            conversacion.append(par)
+            protegidos[0].add(a)
+            protegidos[1].add(b)
+            if len(conversacion) == 3000:
+                break
+    if solo_conversacion:
+        return conversacion
+    for par in validacion:
+        for conjunto, clave in zip(protegidos, claves(par)):
+            conjunto.add(clave)
+    vistos = set(map(claves, entrenamiento))
+    for nombre in FUENTES:
+        inicio = len(entrenamiento)
+        for par in fuente(nombre):
+            a, b = claves(par)
+            if a in protegidos[0] or b in protegidos[1] or (a, b) in vistos:
+                continue
+            vistos.add((a, b))
+            entrenamiento.append(par)
+        print(f"{nombre}: {len(entrenamiento) - inicio:,} pares adicionales", flush=True)
+    return entrenamiento, validacion + conversacion
+
+
 def crear_bpe(pares, ruta):
     tokenizador = Tokenizer(models.BPE(unk_token=ESPECIALES[0]))
     tokenizador.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -101,36 +184,30 @@ def codificar(pares, ingles, espanol):
 
 
 def preparar(pares, ingles, espanol, longitud, bilingue=True):
-    bloques = []
-    for origen, destino in codificar(pares, ingles, espanol):
-        if bilingue:
-            if max(len(origen), len(destino)) + 2 <= longitud:
-                bloques.append((origen, destino))
-        elif len(origen) + 2 <= longitud and len(destino) + 1 <= longitud:
-            bloques.append((origen, destino))
-    if not bloques:
-        raise ValueError("No hay pares para esta longitud y partición.")
-    cantidad = len(bloques)
-    print(f"Pares conservados: {cantidad:,}/{len(pares):,}", flush=True)
-    filas = cantidad * (2 if bilingue else 1)
-    datos = torch.full((filas, 3, longitud), RELLENO, dtype=torch.long)
+    multiplicador = 2 if bilingue else 1
+    datos = np.full((multiplicador, len(pares), 3, longitud), RELLENO, dtype=np.int32)
+    cantidad = 0
 
-    def escribir(indice, marca, entrada, salida):
-        fila = datos[indice]
+    def escribir(fila, marca, entrada, salida):
         fila[0, 0] = marca
-        fila[0, 1 : 1 + entrada.numel()] = entrada
-        fila[0, 1 + entrada.numel()] = FIN
+        fila[0, 1 : 1 + len(entrada)] = entrada
+        fila[0, 1 + len(entrada)] = FIN
         fila[1, 0] = INICIO
-        fila[1, 1 : 1 + salida.numel()] = salida
-        fila[2, : salida.numel()] = salida
-        fila[2, salida.numel()] = FIN
+        fila[1, 1 : 1 + len(salida)] = salida
+        fila[2, : len(salida)] = salida
+        fila[2, len(salida)] = FIN
 
-    for indice, (origen, destino) in enumerate(bloques):
-        entrada, salida = torch.tensor(origen), torch.tensor(destino)
-        escribir(indice, HACIA_ES if bilingue else INICIO, entrada, salida)
+    for origen, destino in codificar(pares, ingles, espanol):
+        if len(origen) + 2 > longitud or len(destino) + multiplicador > longitud:
+            continue
+        escribir(datos[0, cantidad], HACIA_ES if bilingue else INICIO, origen, destino)
         if bilingue:
-            escribir(indice + cantidad, HACIA_EN, salida, entrada)
-    return datos
+            escribir(datos[1, cantidad], HACIA_EN, destino, origen)
+        cantidad += 1
+    if not cantidad:
+        raise ValueError("No hay pares para esta longitud y partición.")
+    print(f"Pares conservados: {cantidad:,}/{len(pares):,}", flush=True)
+    return torch.from_numpy(datos[:, :cantidad].reshape(-1, 3, longitud))
 
 
 def lotes(datos, tamano, semilla=None, desde=0):
@@ -158,7 +235,7 @@ def lotes(datos, tamano, semilla=None, desde=0):
             extra = lote[:1].expand(tamano - len(lote), -1, -1).clone()
             extra[:, 2].fill_(RELLENO)
             lote = torch.cat((lote, extra))
-        yield lote
+        yield lote.long()
 
 
 def medir(pares, tipo):

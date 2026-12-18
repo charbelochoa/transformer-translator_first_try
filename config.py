@@ -21,6 +21,8 @@ class Configuracion:
 
 
 def configurar(perfil, longitud, espera):
+    if perfil == "v2":
+        return Configuracion(longitud, 512, 8, 6, 4, 1408, espera=espera)
     if perfil == "original":
         if longitud > 350 or espera:
             raise ValueError("El modelo original requiere longitud ≤ 350 y espera 0.")

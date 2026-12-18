@@ -1,5 +1,39 @@
 # Traductor inglés ↔ español en TPU v5e-1
 
+## V2 · 44,708,864 parámetros
+
+[**Abrir TPU_V2.ipynb en Colab**](https://colab.research.google.com/github/charbelochoa/transformer-translator_first_try/blob/TPU/TPU_V2.ipynb)
+
+Selecciona v5e-1 y ejecuta el cuaderno en una sesión nueva. Monta Drive para que el entrenador conserve los pesos en `Mi unidad/Traductor_TPU/v2_44m`. El directorio local es `/content/pesos_v2`. El perfil requiere los archivos actualizados de la rama TPU. Con las dependencias instaladas, inicia o reanuda con el mismo comando.
+
+```python
+!python train.py --perfil v2
+```
+
+| Configuración | V2 |
+|---|---|
+| Arquitectura | 6 capas de codificador, 4 de decodificador, dimensión 512, 8 cabezas, SwiGLU de 1,408 |
+| Vocabulario y espera | BPE bilingüe de 16,384, espera de 5 tokens |
+| Entrenamiento | 690,124 pares, 1,380,248 ejemplos por época |
+| Validación | 9,519 pares de OPUS Books y 3,000 de Tatoeba |
+| Lote y duración | 64 ejemplos, 21,567 pasos por época, 20 épocas, 431,340 pasos |
+| Recuperación | Cada 5,000 pasos y al terminar cada época. Una interrupción puede perder hasta 4,999 pasos |
+| Exportación | Se conserva el modelo con menor pérdida media de validación y su ZIP de inferencia |
+
+El modelo parte de pesos nuevos. Se conserva el BPE anterior y la partición de libros para comparar las dos versiones. La pérdida agregada de V2 incluye conversación, por lo que conviene comparar BLEU y chrF por corpus y dirección. Estima la duración con los pasos por segundo de esta corrida tras la compilación. Si el lote de 64 excede la memoria de la TPU, usa `--lote 32` desde el comienzo en rutas nuevas.
+
+```bash
+python inference.py /content/pesos_v2/mejor.pt --direccion es-en --texto "¿Podrías llamarme mañana?"
+python inference.py /content/pesos_v2/mejor.pt --direccion en-es --evaluar 500 --corpus tatoeba
+python inference.py /content/pesos_v2/mejor.pt --direccion es-en --evaluar 500 --corpus libros
+```
+
+Las descargas se verifican con SHA-256. Se añaden [Tatoeba v2023-04-12](https://opus.nlpl.eu/datasets/Tatoeba) de los colaboradores de Tatoeba ([CC BY 2.0 FR](https://creativecommons.org/licenses/by/2.0/fr/)) y una de cada cinco filas de [Europarl v8](https://www.statmt.org/europarl/) de Philipp Koehn, distribuidos por [OPUS, J. Tiedemann, 2012](https://aclanthology.org/L12-1246/). Se filtran duplicados de pares adicionales, textos idénticos, segmentos desproporcionados y coincidencias con validación en cualquier idioma. La reserva de Tatoeba excluye frases presentes en los libros. Revisa las condiciones de cada corpus para el uso previsto. Con `--archivo` se usa únicamente el Parquet indicado.
+
+Se confirmó el recuento sobre el corpus completo y se ejecutó una época de V2 en CPU con una muestra reducida. El rendimiento y la calidad final en TPU quedan por medir.
+
+## Versión anterior · 18,094,080 parámetros
+
 [**Abrir TPU.ipynb en Colab**](https://colab.research.google.com/github/charbelochoa/transformer-translator_first_try/blob/TPU/TPU.ipynb) · [Código original en main](https://github.com/charbelochoa/transformer-translator_first_try/tree/main) · [Pesos originales en Drive](https://drive.google.com/drive/folders/10OsxWC3kLNTw34Hq1TNlqL5stAh-TK5N?usp=drive_link)
 
 Selecciona **TPU v5e-1** en una sesión nueva de Colab y ejecuta todas las celdas del cuaderno. Autoriza el montaje de Drive. El entrenamiento predeterminado recorre **20 épocas** de inglés a español y de español a inglés con un solo modelo de 18,094,080 parámetros. El límite total es de **103,080 pasos** con el corpus y el lote predeterminados.

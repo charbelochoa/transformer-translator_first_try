@@ -91,6 +91,34 @@ class Pruebas(unittest.TestCase):
     def modelo(self, espera):
         return Traductor(Configuracion(12, 32, 4, 2, 2, 64, espera=espera), 64, 64).eval()
 
+    def test_v2(self):
+        from config import configurar
+        from train import ubicaciones
+
+        with patch("sys.argv", ["train.py", "--perfil", "v2", "--sin-respaldo"]):
+            opciones = argumentos()
+        self.assertEqual((opciones.lote, opciones.guardar, opciones.epocas), (64, 5000, 20))
+        ajustes = configurar(opciones.perfil, opciones.longitud, opciones.espera)
+        self.assertEqual((ajustes.dimension, ajustes.capas_origen, ajustes.capas_destino), (512, 6, 4))
+        with patch.object(Path, "mkdir"):
+            self.assertEqual(ubicaciones(opciones)[0].name, "pesos_v2")
+
+    def test_ampliacion(self):
+        import hashlib
+
+        from dataset import ampliar
+
+        frase = next(
+            f"frase {i}" for i in range(5000) if hashlib.sha256(f"frase {i}".encode()).digest()[0] < 6
+        )
+        ejemplos = [(frase, "reserva"), ("otro", "reserva"), (frase, "otra"), ("normal", "corriente")]
+        with patch("dataset.fuente", return_value=ejemplos):
+            entrenamiento, validacion = ampliar([("book", "libro")])
+        self.assertIn((frase, "reserva"), validacion)
+        for indice in (0, 1):
+            self.assertFalse({par[indice] for par in entrenamiento} & {par[indice] for par in validacion})
+        self.assertEqual(len(entrenamiento), len(set(entrenamiento)))
+
     def test_cobertura(self):
         frase = "¿Zoom, WhatsApp y café en Toluca? 你好"
         for tokenizador in (self.ingles, self.espanol):
